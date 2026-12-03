@@ -42,7 +42,14 @@ const bigLog = (lines) => {
     await fs.writeFile(path.join(remote, "z-dir", "inner.txt"), "i\n");
     await fs.writeFile(
       path.join(remote, "note.xml"),
-      '<config>你好\n  <tag a="1">x</tag>\n</config>',
+      [
+        "<config>你好",
+        ...Array.from(
+          { length: 90 },
+          (_, i) => `  <tag a="${i}">${"x".repeat(180)}</tag>`,
+        ),
+        "</config>",
+      ].join("\r\n"),
     );
     await fs.writeFile(path.join(remote, "big.log"), bigLog(2300));
     server = await fixture(remote, {});
@@ -228,6 +235,16 @@ const bigLog = (lines) => {
     );
 
     // Edit mode on a highlightable file: overlay, transparent textarea, live re-highlight, save.
+    const start = await dialog.locator(".preview-scroll").evaluate((el) => {
+      el.scrollTop = 910;
+      el.scrollLeft = 390;
+      return {
+        top:
+          el.scrollTop - el.querySelector('[aria-label="文件内容"]').offsetTop,
+        left: el.scrollLeft,
+      };
+    });
+    assert.ok(start.top > 0 && start.left > 0);
     await dialog.getByRole("button", { name: "编辑", exact: true }).click();
     await page.waitForTimeout(500);
     const ta = dialog.getByLabel("文件内容编辑区");
@@ -238,6 +255,42 @@ const bigLog = (lines) => {
         "rgba(0, 0, 0, 0)",
     );
     const hl = dialog.locator(".preview-editor-hl");
+    const scroll = (locator) =>
+      locator.evaluate((el) => ({
+        top: el.scrollTop,
+        left: el.scrollLeft,
+      }));
+    assert.deepEqual(await scroll(ta), start);
+    assert.deepEqual(await scroll(hl), start);
+    assert.equal(
+      await dialog
+        .getByRole("button", { name: "保存", exact: true })
+        .isDisabled(),
+      true,
+    );
+    await ta.press("ControlOrMeta+f");
+    const search = dialog.getByRole("textbox", { name: "搜索文件内容" });
+    await search.fill('A="85"');
+    await search.press("Enter");
+    assert.equal(
+      await ta.evaluate((el) =>
+        el.value.slice(el.selectionStart, el.selectionEnd),
+      ),
+      'a="85"',
+    );
+    assert.equal(
+      await dialog.locator(".preview-editor-search-mark span").innerText(),
+      'a="85"',
+    );
+    assert.ok((await scroll(ta)).top > start.top);
+    assert.equal((await scroll(ta)).left, 0);
+    await search.press("Escape");
+    assert.equal(await search.count(), 0);
+    assert.equal(
+      await ta.evaluate((el) => el === document.activeElement),
+      true,
+    );
+    ok("edit mode preserves both scroll offsets and supports Ctrl+F", true);
     ok("highlight layer rendered", (await hl.count()) === 1);
     const sizes = await page.evaluate(() => ({
       ta: document.querySelector(".preview-editor").getBoundingClientRect()
@@ -252,7 +305,31 @@ const bigLog = (lines) => {
     );
     await ta.focus();
     await ta.press("ControlOrMeta+End");
-    await ta.type('\n<new attr="v">');
+    await ta.type('\n<new attr="v"> Find.Me find.me');
+    await dialog.getByRole("button", { name: "搜索", exact: true }).click();
+    await search.fill("find.me");
+    await search.press("Enter");
+    assert.equal(
+      await dialog.locator(".preview-search [role=status]").innerText(),
+      "1 / 2",
+    );
+    await dialog.getByRole("button", { name: "下一处" }).click();
+    assert.equal(
+      await dialog.locator(".preview-editor-search-mark span").innerText(),
+      "find.me",
+    );
+    await search.press("Shift+Enter");
+    assert.equal(
+      await dialog.locator(".preview-editor-search-mark span").innerText(),
+      "Find.Me",
+    );
+    await search.fill("missing term");
+    assert.equal(
+      await dialog.locator(".preview-search [role=status]").innerText(),
+      "无匹配",
+    );
+    await search.press("Escape");
+    ok("search navigates literal matches in unsaved edits", true);
     await page.waitForTimeout(700);
     ok("highlight follows typing", (await hl.textContent()).includes("<new"));
     await dialog.getByRole("button", { name: /保存/ }).click();
@@ -270,12 +347,10 @@ const bigLog = (lines) => {
     await entry("big.log").dblclick();
     await dialog.waitFor({ timeout: 10000 });
     await dialog.getByLabel("文件内容").waitFor();
-    ok(
-      "big log preview falls back to plain text",
-      (await dialog
-        .getByText("内容较大，使用纯文本显示", { exact: true })
-        .count()) === 1,
-    );
+    await dialog
+      .getByText("内容较大，使用纯文本显示", { exact: true })
+      .waitFor();
+    ok("big log preview falls back to plain text", true);
     await dialog.getByRole("button", { name: "编辑", exact: true }).click();
     const bigTa = dialog.getByLabel("文件内容编辑区");
     await bigTa.waitFor();
@@ -295,6 +370,25 @@ const bigLog = (lines) => {
       Math.abs(bigSizes.taH - bigSizes.stackH) < 3,
       JSON.stringify(bigSizes),
     );
+    await bigTa.press("ControlOrMeta+f");
+    await search.fill("probe-tail-marker");
+    await search.press("Enter");
+    assert.equal(
+      await dialog.locator(".preview-editor-search-mark span").innerText(),
+      "PROBE-TAIL-MARKER",
+    );
+    const markerVisible = await dialog
+      .locator(".preview-editor-search-mark span")
+      .evaluate((el) => {
+        const match = el.getBoundingClientRect();
+        const view = el
+          .closest(".preview-editor-search-mark")
+          .getBoundingClientRect();
+        return match.top >= view.top && match.bottom <= view.bottom;
+      });
+    assert.equal(markerVisible, true);
+    await search.press("Escape");
+    ok("search finds and shows a match at the tail of a large file", true);
     await bigTa.evaluate((el) => {
       el.scrollTop = el.scrollHeight;
     });

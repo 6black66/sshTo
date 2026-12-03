@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Maximize2,
   Minimize2,
@@ -7,6 +7,7 @@ import {
   LoaderCircle,
   Pencil,
   Save,
+  Search,
   X,
 } from "lucide-react";
 import { api, type FilePreview as PreviewResult } from "./types";
@@ -15,6 +16,7 @@ import { HIGHLIGHT_LIMIT, languageFor } from "./syntax";
 const SIZE_KEY = "preview-size";
 const MIN_W = 480,
   MIN_H = 320;
+const LINE_HEIGHT = 22;
 const clampSize = (w: number, h: number) => ({
   w: Math.max(MIN_W, Math.min(Math.round(w), window.innerWidth - 48)),
   h: Math.max(MIN_H, Math.min(Math.round(h), window.innerHeight - 48)),
@@ -57,29 +59,95 @@ export default function FilePreview({
   const editorLineNumbers = useRef<HTMLPreElement>(null);
   const editor = useRef<HTMLTextAreaElement>(null);
   const previewScroll = useRef<HTMLDivElement>(null);
-  const scrollTop = useRef(0);
-  const scrollLeft = useRef(0);
+  const editStart = useRef({ top: 0, left: 0 });
   const [searchOpen, setSearchOpen] = useState(false);
   const [search, setSearch] = useState("");
+  const [matchIndex, setMatchIndex] = useState(-1);
   const searchInput = useRef<HTMLInputElement>(null);
+  const searchLine = useRef<HTMLPreElement>(null);
+  const searchMatch = useRef<HTMLSpanElement>(null);
   const highlighter = useRef<Worker | undefined>(undefined);
-  const dirty = editing && !!result && text !== result.text;
+  const originalText = useMemo(
+    () => result?.text.replace(/\r\n?/g, "\n") ?? "",
+    [result],
+  );
+  const dirty = editing && !!result && text !== originalText;
+  const content = editing ? text : (result?.text ?? "");
+  const matches = useMemo(() => {
+    if (!searchOpen || !search) return [];
+    const literal = search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const offsets: number[] = [];
+    const pattern = new RegExp(literal, "giu");
+    for (const match of content.matchAll(pattern)) offsets.push(match.index);
+    return offsets;
+  }, [content, search, searchOpen]);
+  const matchStart = matches[matchIndex];
+  const matchEnd = matchStart + search.length;
+  const lineStart =
+    matchStart === undefined
+      ? 0
+      : content.lastIndexOf("\n", matchStart - 1) + 1;
+  const matchTop =
+    matchStart === undefined
+      ? 0
+      : (content.slice(0, lineStart).match(/\n/g)?.length ?? 0) * LINE_HEIGHT;
+
   const syncEditorScroll = (top: number, left: number) => {
     if (editorHl.current) {
       editorHl.current.scrollTop = top;
       editorHl.current.scrollLeft = left;
     }
     if (editorLineNumbers.current) editorLineNumbers.current.scrollTop = top;
+    if (searchLine.current)
+      searchLine.current.style.translate = `${-left}px ${-top}px`;
   };
-  // A textarea is mounted only after switching modes. Restore its position after
-  // layout, when its scroll height is available, rather than relying on a click
-  // handler racing React's render.
   useLayoutEffect(() => {
     if (!editing || !editor.current) return;
-    editor.current.scrollTop = scrollTop.current;
-    editor.current.scrollLeft = scrollLeft.current;
-    syncEditorScroll(scrollTop.current, scrollLeft.current);
+    const textarea = editor.current;
+    const firstLine = Math.floor(
+      Math.max(0, editStart.current.top) / LINE_HEIGHT,
+    );
+    const linesAbove = textarea.value.split("\n", firstLine);
+    const offset = firstLine ? linesAbove.join("\n").length + 1 : 0;
+    textarea.setSelectionRange(offset, offset);
+    textarea.focus({ preventScroll: true });
+    textarea.scrollTop = editStart.current.top;
+    textarea.scrollLeft = editStart.current.left;
   }, [editing]);
+  useLayoutEffect(() => {
+    const textarea = editor.current;
+    if (textarea) syncEditorScroll(textarea.scrollTop, textarea.scrollLeft);
+  }, [editing, editHtml, text]);
+  useLayoutEffect(() => {
+    if (matchStart === undefined) return;
+    const textarea = editor.current;
+    if (editing && textarea && searchMatch.current && searchLine.current) {
+      const line = searchLine.current.getBoundingClientRect();
+      const match = searchMatch.current.getBoundingClientRect();
+      const left = match.left - line.left;
+      const right = left + match.width;
+      const top = matchTop + parseFloat(getComputedStyle(textarea).paddingTop);
+      textarea.setSelectionRange(matchStart, matchEnd);
+      if (
+        top < textarea.scrollTop ||
+        top + LINE_HEIGHT > textarea.scrollTop + textarea.clientHeight
+      )
+        textarea.scrollTop = top - (textarea.clientHeight - LINE_HEIGHT) / 2;
+      const gutter = parseFloat(getComputedStyle(textarea).paddingLeft);
+      if (
+        left < textarea.scrollLeft + gutter ||
+        right > textarea.scrollLeft + textarea.clientWidth
+      )
+        textarea.scrollLeft =
+          left -
+          Math.max(gutter, (textarea.clientWidth + gutter - match.width) / 2);
+      syncEditorScroll(textarea.scrollTop, textarea.scrollLeft);
+    } else if (previewScroll.current) {
+      const scroll = previewScroll.current;
+      const body = scroll.querySelector<HTMLElement>('[aria-label="文件内容"]');
+      scroll.scrollTop = (body?.offsetTop ?? 0) + matchTop;
+    }
+  }, [editing, matchStart, matchEnd, matchTop]);
   useEffect(() => () => highlighter.current?.terminate(), []);
   useEffect(() => {
     if (searchOpen) searchInput.current?.focus();
@@ -126,6 +194,9 @@ export default function FilePreview({
     setStatus("");
     setOverwriteAsk(false);
     setCloseAsk(false);
+    setSearchOpen(false);
+    setSearch("");
+    setMatchIndex(-1);
     void api<PreviewResult>(
       "files:preview",
       requestId,
@@ -182,6 +253,27 @@ export default function FilePreview({
     if (dirty) setCloseAsk(true);
     else onClose();
   };
+  const openSearch = () => {
+    if (searchOpen) {
+      searchInput.current?.focus();
+      searchInput.current?.select();
+    } else setSearchOpen(true);
+  };
+  const closeSearch = () => {
+    setSearchOpen(false);
+    setMatchIndex(-1);
+    (editor.current ?? panel.current)?.focus({ preventScroll: true });
+  };
+  const moveMatch = (direction: number) => {
+    if (!matches.length) return;
+    setMatchIndex((index) =>
+      index < 0
+        ? direction > 0
+          ? 0
+          : matches.length - 1
+        : (index + direction + matches.length) % matches.length,
+    );
+  };
   const startResize = (e: React.PointerEvent<HTMLDivElement>) => {
     if (maximized || !panel.current) return;
     e.preventDefault();
@@ -223,15 +315,20 @@ export default function FilePreview({
         aria-modal="true"
         aria-labelledby="preview-title"
         onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return;
           if (e.key === "Escape") {
             e.stopPropagation();
-            if (searchOpen) setSearchOpen(false);
+            if (searchOpen) closeSearch();
             else if (closeAsk) setCloseAsk(false);
             else requestClose();
           }
-          if (!editing && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+          if (
+            result &&
+            (e.ctrlKey || e.metaKey) &&
+            e.key.toLowerCase() === "f"
+          ) {
             e.preventDefault();
-            setSearchOpen(true);
+            openSearch();
           }
           if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
             e.preventDefault();
@@ -301,10 +398,17 @@ export default function FilePreview({
               disabled={!result || result.truncated}
               onClick={() => {
                 if (!result) return;
-                setText(result.text);
+                setText(originalText);
                 setStatus("");
-                scrollTop.current = previewScroll.current?.scrollTop || 0;
-                scrollLeft.current = previewScroll.current?.scrollLeft || 0;
+                const scroll = previewScroll.current;
+                const body = scroll?.querySelector<HTMLElement>(
+                  '[aria-label="文件内容"]',
+                );
+                editStart.current = {
+                  top: (scroll?.scrollTop ?? 0) - (body?.offsetTop ?? 0),
+                  left: scroll?.scrollLeft ?? 0,
+                };
+                setMatchIndex(-1);
                 setEditing(true);
               }}
             >
@@ -312,6 +416,14 @@ export default function FilePreview({
               编辑
             </button>
           )}
+          <button
+            title="搜索（Ctrl+F）"
+            aria-label="搜索"
+            disabled={!result}
+            onClick={openSearch}
+          >
+            <Search size={15} />
+          </button>
           <button
             disabled={!result}
             onClick={() => {
@@ -351,22 +463,39 @@ export default function FilePreview({
             <button onClick={() => void save(true)}>覆盖保存</button>
           </div>
         )}
-        {searchOpen && !editing && (
+        {searchOpen && (
           <div className="preview-search">
-            <input ref={searchInput} aria-label="搜索文件内容" placeholder="搜索…" value={search}
-              onChange={(e) => setSearch(e.target.value)}
+            <input
+              ref={searchInput}
+              aria-label="搜索文件内容"
+              placeholder="搜索…"
+              value={search}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setMatchIndex(-1);
+              }}
               onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  const value = search.trim();
-                  if (!value || !result) return;
-                  const at = result.text.toLowerCase().indexOf(value.toLowerCase());
-                  if (at >= 0 && previewScroll.current) {
-                    const line = result.text.slice(0, at).split("\n").length - 1;
-                    previewScroll.current.scrollTop = line * 22.1 + 20;
-                  }
+                if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  moveMatch(e.shiftKey ? -1 : 1);
                 }
-              }} />
-            <button onClick={() => setSearchOpen(false)} title="关闭搜索">Esc</button>
+              }}
+            />
+            <span role="status">
+              {search &&
+                (matches.length
+                  ? `${matchIndex + 1} / ${matches.length}`
+                  : "无匹配")}
+            </span>
+            <button disabled={!matches.length} onClick={() => moveMatch(-1)}>
+              上一处
+            </button>
+            <button disabled={!matches.length} onClick={() => moveMatch(1)}>
+              下一处
+            </button>
+            <button onClick={closeSearch} title="关闭搜索">
+              Esc
+            </button>
           </div>
         )}
         {closeAsk && (
@@ -382,7 +511,16 @@ export default function FilePreview({
           </div>
         ) : result && editing ? (
           <div className="preview-editor-stack">
-            <pre ref={editorLineNumbers} className="preview-line-numbers" aria-hidden="true">{text.split("\n").map((_, i) => i + 1).join("\n")}</pre>
+            <pre
+              ref={editorLineNumbers}
+              className="preview-line-numbers"
+              aria-hidden="true"
+            >
+              {text
+                .split("\n")
+                .map((_, i) => i + 1)
+                .join("\n")}
+            </pre>
             {editHtml !== null && (
               <pre
                 ref={editorHl}
@@ -391,6 +529,16 @@ export default function FilePreview({
                 style={composing ? { visibility: "hidden" } : undefined}
                 dangerouslySetInnerHTML={{ __html: editHtml + "\n" }}
               />
+            )}
+            {matchStart !== undefined && (
+              <div className="preview-editor-search-mark" aria-hidden="true">
+                <pre ref={searchLine} style={{ top: matchTop }}>
+                  {text.slice(lineStart, matchStart)}
+                  <span ref={searchMatch}>
+                    {text.slice(matchStart, matchEnd)}
+                  </span>
+                </pre>
+              </div>
             )}
             <textarea
               ref={editor}
@@ -401,11 +549,15 @@ export default function FilePreview({
               }
               aria-label="文件内容编辑区"
               value={text}
-              onChange={(e) => setText(e.target.value)}
+              onChange={(e) => {
+                setText(e.target.value);
+                setMatchIndex(-1);
+              }}
               onScroll={(e) => {
-                scrollTop.current = e.currentTarget.scrollTop;
-                scrollLeft.current = e.currentTarget.scrollLeft;
-                syncEditorScroll(scrollTop.current, scrollLeft.current);
+                syncEditorScroll(
+                  e.currentTarget.scrollTop,
+                  e.currentTarget.scrollLeft,
+                );
               }}
               onCompositionStart={() => setComposing(true)}
               onCompositionEnd={() => setComposing(false)}
@@ -413,11 +565,13 @@ export default function FilePreview({
             />
           </div>
         ) : result ? (
-          <div className="preview-scroll" ref={previewScroll} onScroll={(e) => {
-            scrollTop.current = e.currentTarget.scrollTop;
-            scrollLeft.current = e.currentTarget.scrollLeft;
-          }}>
-            <pre className="preview-readonly-line-numbers" aria-hidden="true">{result.text.split("\n").map((_, i) => i + 1).join("\n")}</pre>
+          <div className="preview-scroll" ref={previewScroll}>
+            <pre className="preview-readonly-line-numbers" aria-hidden="true">
+              {result.text
+                .split("\n")
+                .map((_, i) => i + 1)
+                .join("\n")}
+            </pre>
             <HighlightedText text={result.text} path={file.path} />
             {!result.text && <div className="preview-message">此文件为空</div>}
           </div>
